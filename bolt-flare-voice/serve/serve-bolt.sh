@@ -20,7 +20,7 @@ FL=${FL:-$HOME/flare-bolt}
 PKG=${PKG:-$FX/packages/bolt-lilicorr-c2-speech.safetensors}
 PORT=${PORT:-8000}; HOST=${HOST:-0.0.0.0}
 MEM=${MEMORY_LIMIT:-60G}  # Bolt ~28 GiB + ~30 GiB cache; leaves ~60 GiB for voice models and the OS
-# Verify 4 drafts per round (verify-width sweep, 2026-10-25): 60.8 vs 58.8 tok/s and the 8th token 217 vs 230 ms on held-out voice turns.
+# Verify 4 drafts per round (verify-width sweep, 2026-10-25): 60.8 vs 58.8 GPU-active tok/s and the 8th content chunk 217 vs 230 ms on held-out voice turns.
 TAIL="--prefill-short-tail 512 --prefill-short-tail-keep-last"  # auto: one pass for reasoning-off turns, keep-last for reasoning turns
 sudo -n prlimit --pid $$ --memlock=16332894208:16332894208 2>/dev/null || true
 FP=$(cd "$FL" && CUDA_VISIBLE_DEVICES='' .venv/bin/python - "$FX/flare-config.toml" <<'PY'
@@ -33,16 +33,15 @@ PY
 )
 WARM_PROMPT=${WARM_PROMPT-$HERE/persona.txt}
 if [ -n "${WARM_PROMPT:-}" ]; then
-  ( for _ in $(seq 1 120); do curl -s -m 2 http://127.0.0.1:$PORT/health >/dev/null && break; sleep 2; done
-    python3 - "$WARM_PROMPT" $PORT <<'PY'
-import json, sys, urllib.request
-system = open(sys.argv[1]).read(); port = sys.argv[2]
-body = {"model": "bolt", "messages": [{"role": "system", "content": system}, {"role": "user", "content": "Hello."}],
-        "max_tokens": 8, "chat_template_kwargs": {"enable_thinking": False}}
-urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
-                       {"Content-Type": "application/json"}), timeout=120).read()
-print("[serve-bolt] system prompt warmed into the prefix cache")
-PY
+  (
+    for _ in $(seq 1 120); do
+      if curl -fsS -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+        exec python3 "$HERE/warm_prompt.py" "$WARM_PROMPT" "$PORT"
+      fi
+      sleep 2
+    done
+    echo "Bolt persona warm-up timed out" >&2
+    exit 1
   ) &
 fi
 # MPS=1: join (or start) a per-user CUDA MPS daemon shared with your speech models, so Bolt and STT/TTS kernels

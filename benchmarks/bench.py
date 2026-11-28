@@ -37,6 +37,7 @@ import random
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +52,6 @@ from benchmarks.common import (REASONING_MODES, REPO_ROOT, MetricsScraper, appen
 
 SCHEMA = "nemotron-hyperdrive/bench/v1"
 RESULTS_DIR = REPO_ROOT / "benchmarks" / "results"
-DRYRUN_DIR = Path("/tmp/nemotron-hyperdrive-dryrun")
 STANDARD_SIZES = ["4k-512", "8k-512", "16k-1024", "32k-1024", "64k-2048"]
 PRESETS = {
     "standard": [f"text:{s}" for s in STANDARD_SIZES],
@@ -317,7 +317,11 @@ class Runner:
         self.dry_run = dry_run
         from benchmarks.textgen import TEXTGEN_VERSION, ChatTokenizer
         self.textgen_version = TEXTGEN_VERSION
-        self.tok = ChatTokenizer(args.tokenizer)
+        if dry_run:
+            from benchmarks.mock_server import mock_tokenizer
+            self.tok = mock_tokenizer(args.tokenizer)
+        else:
+            self.tok = ChatTokenizer(args.tokenizer)
         self.ident = server_identity(self.base_url)
         if "model_id" not in self.ident:
             raise SystemExit(f"server at {self.base_url} not reachable: {self.ident.get('error')}")
@@ -642,8 +646,8 @@ def run(args: argparse.Namespace, base_url: str, out_dir: Path, dry_run: bool = 
 def dry_run(args: argparse.Namespace) -> int:
     """Start the mock server in-process and validate records end to end (CPU only, no GPU lock)."""
     from benchmarks import mock_server
-    from benchmarks.textgen import resolve_tokenizer_dir
-    tok_dir = resolve_tokenizer_dir(args.tokenizer)
+    tokenizer_args = ["--tokenizer", args.tokenizer] if args.tokenizer else []
+    run_dir = Path(tempfile.mkdtemp(prefix="hyperdrive-bench-"))
     failures: list[str] = []
 
     def check(cond: bool, msg: str) -> None:
@@ -659,10 +663,9 @@ def dry_run(args: argparse.Namespace) -> int:
     ]
     if not args.no_image_dry:
         scenarios.append(("vllm", [], "image:2k-32", "1", True))
-    DRYRUN_DIR.mkdir(parents=True, exist_ok=True)
     for flavor, extra, wls, conc, expect_valid in scenarios:
         margs = mock_server.build_parser().parse_args(
-            ["--port", "0", "--flavor", flavor, "--tokenizer", tok_dir, "--prefill-tok-s", "200000",
+            ["--port", "0", "--flavor", flavor, *tokenizer_args, "--prefill-tok-s", "200000",
              "--step-ms", "4", "--accept-prob", "0.6", "--draft-len", "3", *extra])
         srv = mock_server.make_server(margs)
         th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -673,11 +676,12 @@ def dry_run(args: argparse.Namespace) -> int:
         a = argparse.Namespace(**vars(args))
         a.label, a.framework, a.run_id = f"dryrun-{flavor}", None, None
         a.workloads, a.concurrency, a.repeats, a.warmups = wls, conc, 2, 1
-        a.idle_sample_s, a.tokenizer = 0.5, tok_dir
+        a.idle_sample_s = 0.5
         try:
-            path, recs = run(a, url, DRYRUN_DIR, dry_run=True)
+            path, recs = run(a, url, run_dir, dry_run=True)
         finally:
             srv.shutdown()
+            srv.server_close()
         lines = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
         check(len(lines) == len(recs) and len(recs) > 0, f"{flavor}: jsonl record count")
         for r in recs:
@@ -715,7 +719,8 @@ def dry_run(args: argparse.Namespace) -> int:
             if flavor == "sglang":
                 check(sp["drafts"] in (None, 0) and sp["acceptance_rate"] is None, f"{tag}: no spec when draft_len=0")
             m = r["memory"]
-            check(m.get("samples", 0) >= 1 and m.get("peak_used_mb", 0) > 0, f"{tag}: memory samples")
+            if Path("/proc/meminfo").is_file():
+                check(m.get("samples", 0) >= 1 and m.get("peak_used_mb", 0) > 0, f"{tag}: memory samples")
             pw = r["power"]
             if pw and pw["samples"]:
                 check(pw["energy_j"] is not None and pw["energy_j"] > 0, f"{tag}: energy integration")
@@ -726,7 +731,7 @@ def dry_run(args: argparse.Namespace) -> int:
     # unit check: trapezoid integration
     e = integrate_energy([(0.0, 10.0), (1.0, 20.0), (2.0, 20.0)], 0.5, 2.0)
     check(e is not None and abs(e - (0.5 * (15 + 20) / 2 + 20.0)) < 1e-9, "energy trapezoid unit test")
-    print(f"[dry-run] results in {DRYRUN_DIR}")
+    print(f"[dry-run] results in {run_dir}")
     if failures:
         print(f"[dry-run] FAILED ({len(failures)} checks)")
         return 1
@@ -751,6 +756,8 @@ def main() -> None:
         path, recs = run(args, args.base_url, out_dir)
     n_valid = sum(r["valid"] for r in recs)
     print(f"[bench] wrote {len(recs)} record(s) ({n_valid} valid) to {path}")
+    if not recs or n_valid != len(recs):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

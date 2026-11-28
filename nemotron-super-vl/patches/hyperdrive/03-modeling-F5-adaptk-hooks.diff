@@ -1,6 +1,6 @@
 --- a/tensorrt_llm/_torch/models/modeling_nemotron_h.py	2026-10-23 02:02:45.880560960 +0000
 +++ b/tensorrt_llm/_torch/models/modeling_nemotron_h.py	2026-10-23 02:02:46.061562611 +0000
-@@ -163,6 +163,75 @@
+@@ -163,6 +163,86 @@
                                 **kwargs)
  
  
@@ -51,22 +51,33 @@
 +        return None
 +    w = getattr(spec_metadata, "_dflash_worker", None)
 +    vlen = getattr(w, "_nhd_vlen", None) if w is not None else None
-+    if vlen is None or getattr(w, "_batch_to_slot", None) is None:
++    if (vlen is None or getattr(w, "_batch_to_slot", None) is None
++            or not w._nhd_can_truncate_verify(spec_metadata)):
 +        return None
 +    nc = attn_metadata.num_contexts
 +    ng = attn_metadata.num_seqs - nc
 +    T = int(getattr(spec_metadata, "runtime_draft_len", 0) or 0) + 1
 +    if ng <= 0 or T <= 1:
 +        return None
-+    n_ctx_tok = num_tokens - ng * T
-+    if n_ctx_tok < 0:
++    # The runner packs context first, then generation, then optional graph padding.
++    # seq_lens is the host-side list of input rows for each live request.
++    lengths = spec_metadata.seq_lens
++    if lengths is None or len(lengths) != nc + ng or any(length != T for length in lengths[nc:]):
++        return None
++    n_ctx_tok = sum(lengths[:nc])
++    live = n_ctx_tok + ng * T
++    if live != spec_metadata.num_tokens or live > num_tokens:
 +        return None
 +    dev = vlen.device
 +    vl = vlen[w._batch_to_slot[nc:nc + ng]].long()
 +    j = torch.arange(T, device=dev)
 +    rj = torch.minimum(j[None, :], vl[:, None])
 +    gen = (n_ctx_tok + torch.arange(ng, device=dev)[:, None] * T + rj).flatten()
-+    src = torch.cat([torch.arange(n_ctx_tok, device=dev), gen]) if n_ctx_tok else gen
++    src = gen
++    if n_ctx_tok:
++        src = torch.cat((torch.arange(n_ctx_tok, device=dev), src))
++    if live < num_tokens:
++        src = torch.cat((src, torch.arange(live, num_tokens, device=dev)))
 +    if not _NHD_ADAPTK_LOGGED:
 +        _NHD_ADAPTK_LOGGED = True
 +        logger.info(f"[nhd-adaptk] routing override engaged (tokens={num_tokens}, gens={ng}, T={T})")
@@ -76,7 +87,7 @@
  class NemotronHMOE(nn.Module):
  
      def __init__(
-@@ -386,17 +455,25 @@
+@@ -386,17 +466,25 @@
              return shared_expert_output
  
          def _compute_routed_output():
@@ -112,7 +123,7 @@
  
              final_hidden_states = self.experts(
                  routed_hidden_states,
-@@ -441,6 +518,26 @@
+@@ -441,6 +529,26 @@
          return final_hidden_states.view(orig_shape)
  
  
@@ -139,7 +150,7 @@
  class NemotronHLayer(DecoderLayer):
  
      def __init__(
-@@ -663,6 +760,8 @@
+@@ -663,6 +771,8 @@
              hidden_states, residual, high_precision_normed_output = self.norm(
                  hidden_states, residual)
              hidden_states = (hidden_states, high_precision_normed_output)
@@ -148,7 +159,7 @@
          else:
              hidden_states, residual = self.norm(hidden_states, residual)
  
-@@ -686,6 +785,33 @@
+@@ -686,6 +796,33 @@
          return hidden_states, residual
  
  
@@ -164,7 +175,7 @@
 +        model.__dict__["_nhd_sync_debug"] = os.environ.get("NHD_SYNC_DEBUG", "")
 +        if model.__dict__["_nhd_sync_debug"] in ("warn", "error"):
 +            torch.cuda.set_sync_debug_mode(model.__dict__["_nhd_sync_debug"])
-+            logger.info(f"[nhd] torch.cuda.set_sync_debug_mode({model.__dict__[_nhd_sync_debug]!r})")
++            logger.info(f"[nhd] torch.cuda.set_sync_debug_mode({model.__dict__['_nhd_sync_debug']!r})")
 +    if os.environ.get("NHD_L2_PREFETCH", "0") in ("", "0"):
 +        return None
 +    pf = model.__dict__.get("_nhd_l2_pf")
@@ -182,7 +193,7 @@
  class NemotronHModel(DecoderModel):
  
      def __init__(self, model_config: NemotronHModelConfig):
-@@ -781,7 +907,14 @@
+@@ -781,7 +918,14 @@
  
          hidden_states = inputs_embeds
          residual = torch.zeros_like(hidden_states)
@@ -198,7 +209,7 @@
              hidden_states, residual = layer(
                  position_ids,
                  hidden_states,
-@@ -791,6 +924,9 @@
+@@ -791,6 +935,9 @@
                  lora_params=lora_params,
                  mamba_metadata=mamba_metadata,
              )

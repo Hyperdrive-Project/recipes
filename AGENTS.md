@@ -46,8 +46,8 @@ at the root. Each recipe is a folder with its own README:
 ## Recipe-specific notes
 
 - **TensorRT-LLM (B300/B200):** build the image with `docker build --build-arg NHD_STACK=v3 -t nemotron-hyperdrive:1.4.0rc1-v3 .`
-  from `nemotron-super-vl/`. Every patch is gated by an `NHD_*` env var from the config's `.env` file; with none set the
-  image is stock TensorRT-LLM. v3 needs `scripts/make_fp4_mamba.sh` once (GPU, ~1 min).
+  from `nemotron-super-vl/`. The performance switches are in the config’s `.env` file. The patched image also includes parser fixes.
+  Use the original NVIDIA image for a stock baseline. v3 needs `scripts/make_fp4_mamba.sh` once (GPU, ~1 min).
 - **Block reuse is off** in the B200/B300 v2/v3 configs because the benchmark has no shared prefixes. For chat with long
   shared system prompts, set `enable_block_reuse: true` and re-measure.
 - **DGX Spark has 128 GB of unified memory** shared by the CPU and GPU. Keep other GPU jobs off it while a recipe loads,

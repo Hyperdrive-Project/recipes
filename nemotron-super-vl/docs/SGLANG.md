@@ -3,6 +3,7 @@
 One B200, image `lmsysorg/sglang:nemotron3-5-super` (sglang dev, torch 2.14.1+cu130, flashinfer 0.7.1), TP1, FP8 KV,
 AIPerf 0.13 8K in / 1K out, ignore_eos, **unique prompts per point** (`--num-dataset-entries N+C`; 0 cached prefill
 tokens confirmed in the server logs). Recipe: [`configs/sglang/serve-b200.sh`](../configs/sglang/serve-b200.sh).
+Run `WAIT_READY=1 configs/sglang/serve-b200.sh ./models` from the recipe directory to wait for the new SGLang container to own the endpoint and report the expected model. For an existing launch, use `scripts/wait_ready.sh 3600 nhd-sglang`.
 
 ## Recipe result (Nov 7, 2026)
 

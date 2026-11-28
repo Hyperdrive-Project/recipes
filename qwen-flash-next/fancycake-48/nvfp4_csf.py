@@ -6,6 +6,7 @@
 import itertools
 import os
 import time
+import weakref
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 
 import regex as re
@@ -42,14 +43,14 @@ _HD_STATIC = os.environ.get("HYPERDRIVE_CSF_STATIC") == "1"
 _HD_FREE = os.environ.get("HYPERDRIVE_CSF_STATIC_FREE") == "1"
 _HD_LOG = os.environ.get("HYPERDRIVE_CSF_LOG") == "1"
 _HD_LAYERS = os.environ.get("HYPERDRIVE_CSF_STATIC_LAYERS", "all")
-_HD_STATIC_PTRS: set[int] = set()
+_HD_STATIC_METHODS = weakref.WeakValueDictionary()
 # Deferred mode: load stock, then expand into per-layer scales after load_model, past the load
 # memory dip and before b12x preparation binds any storage. Layers it cannot convert stay stock.
 _HD_DEFER = os.environ.get("HYPERDRIVE_CSF_STATIC_DEFER") == "1"
-_HD_VERIFY = os.environ.get("HYPERDRIVE_CSF_STATIC_VERIFY") == "1"
+_HD_EXPECT_LAYERS = int(os.environ.get("HYPERDRIVE_CSF_EXPECT_LAYERS", "0"))
 _HD_MIN_GIB = float(os.environ.get("HYPERDRIVE_CSF_STATIC_MIN_GIB", "6"))
 _HD_PENDING: list = []
-_HD_CONVERTED: list = []
+_HD_CONVERTED = weakref.WeakSet()
 _HD_LOG_LEFT = [960]
 
 
@@ -73,12 +74,16 @@ def _hd_install_decode_patch() -> None:
             if not _is_current_stream_capturing() and ids.numel() < 64:
                 _HD_LOG_LEFT[0] -= 1
                 print(f"HD_CSF routes={ids.numel()} distinct={ids.unique().numel()}", flush=True)
-        if out13.data_ptr() in _HD_STATIC_PTRS:
-            # Scales are already in place; keep only the barrier reset the MoE expects.
-            if barriers is not None:
-                barriers[0].zero_()
-                barriers[1].zero_()
-            return
+        method = _HD_STATIC_METHODS.get(id(self))
+        if method is not None and method.prepared._impl.nvfp4_csf is self:
+            dest = (out13.data_ptr(), out2.data_ptr())
+            if dest == method._hd_static_ptrs:
+                if barriers is not None:
+                    barriers[0].zero_()
+                    barriers[1].zero_()
+                return
+            if getattr(method, "_hd_freed", False) or any(ptr in method._hd_static_ptrs for ptr in dest):
+                raise RuntimeError("FancyCake decoder called with unexpected scale buffers")
         return stock(self, ids, out13, out2, barriers=barriers)
 
     Nvfp4CsfDecoder.decode = decode
@@ -145,12 +150,39 @@ def _hd_repoint(impl, old, new):
     return replace(impl, representation=rep, w1_blockscale=new[0], w2_blockscale=new[1])
 
 
+def _hd_expand_verified(prepared, layer_index: int) -> bool:
+    """Compare permanent scales with the stock routed decoder before bypassing it."""
+    from b12x.moe import fused_moe
+
+    impl = prepared._impl
+    decoder = impl.nvfp4_csf
+    if decoder is None:
+        return False
+    scales = (impl.w1_blockscale, impl.w2_blockscale)
+    for scale in scales:
+        scale.view(torch.uint8).fill_(0x5A)
+    if not fused_moe.expand_scales(prepared):
+        return False
+    # Different initial bytes detect an expansion that missed the same bytes on both sides.
+    reference = tuple(torch.full_like(s.view(torch.uint8), 0xA5).view(s.dtype) for s in scales)
+    ids = torch.arange(decoder.first.num_experts, device=scales[0].device, dtype=torch.int32)
+    decoder.decode(ids, *reference)
+    matched = all(torch.equal(s.view(torch.uint8), r.view(torch.uint8))
+                  for s, r in zip(scales, reference, strict=True))
+    if not matched:
+        print(f"HD_CSF static verification failed for layer={layer_index}; retaining stock decode", flush=True)
+    return matched
+
+
 def _hd_materialize_static() -> None:
     pending = sorted(_HD_PENDING, key=lambda item: item[0].layer_index)
     _HD_PENDING.clear()
     if not pending:
         return
     start, first_avail, done = time.perf_counter(), _hd_mem_available_gib(), 0
+    indices = {method.layer_index for method, _ in pending}
+    if _HD_EXPECT_LAYERS and (indices != set(range(_HD_EXPECT_LAYERS)) or len(pending) != _HD_EXPECT_LAYERS):
+        raise RuntimeError(f"FancyCake expected layers 0..{_HD_EXPECT_LAYERS - 1} once each, found {sorted(indices)}")
     with torch.no_grad():
         for method, layer in pending:
             avail = _hd_mem_available_gib()
@@ -158,8 +190,10 @@ def _hd_materialize_static() -> None:
                 print(f"HD_CSF defer_stopped layer={method.layer_index} avail_gib={avail:.1f}", flush=True)
                 break
             done += method._hd_make_static(layer)
+    if _HD_EXPECT_LAYERS and (done != _HD_EXPECT_LAYERS or done != len(pending)):
+        raise RuntimeError(f"FancyCake verified {done}/{len(pending)} layers; expected {_HD_EXPECT_LAYERS}")
     print(
-        f"HD_CSF defer_done converted={done}/{len(pending)} s={time.perf_counter() - start:.2f} "
+        f"HD_CSF defer_done verified={done}/{len(pending)} s={time.perf_counter() - start:.2f} "
         f"avail_gib={first_avail:.1f}->{_hd_mem_available_gib():.1f}",
         flush=True,
     )
@@ -167,13 +201,17 @@ def _hd_materialize_static() -> None:
 
 def _hd_free_converted() -> None:
     freed = 0
-    for method in _HD_CONVERTED:
+    converted = list(_HD_CONVERTED)
+    for method in converted:
         decoder = method.prepared._impl.nvfp4_csf
         if decoder is not None and not getattr(method, "_hd_freed", False):
-            method._hd_freed = True
-            freed += _hd_free_tensors((decoder.first, decoder.second))
+            released_bytes = _hd_free_tensors((decoder.first, decoder.second))
+            if released_bytes:
+                method._hd_freed = True
+                freed += released_bytes
+    released = sum(bool(getattr(method, "_hd_freed", False)) for method in converted)
     torch.cuda.empty_cache()
-    print(f"HD_CSF defer_freed layers={len(_HD_CONVERTED)} bytes={freed}", flush=True)
+    print(f"HD_CSF defer_freed released={released}/{len(converted)} bytes={freed}", flush=True)
 
 
 def _hd_install_worker_hook() -> None:
@@ -563,10 +601,12 @@ class Nvfp4CsfMoEMethod(FusedMoEMethodBase):
         self.moe_done = torch.cuda.Event()
         self.scales_ready = torch.cuda.Event()
         if self._hd_static:
-            fused_moe.expand_scales(prepared)
-            torch.cuda.synchronize(device)
-            _HD_STATIC_PTRS.add(prepared._impl.w1_blockscale.data_ptr())
-        elif self.use_a16 and envs.VLLM_B12X_CSF_SCALE_PREFETCH:
+            self._hd_static = _hd_expand_verified(prepared, self.layer_index)
+            if self._hd_static:
+                impl = prepared._impl
+                self._hd_static_ptrs = (impl.w1_blockscale.data_ptr(), impl.w2_blockscale.data_ptr())
+                _HD_STATIC_METHODS[id(impl.nvfp4_csf)] = self
+        if not self._hd_static and self.use_a16 and envs.VLLM_B12X_CSF_SCALE_PREFETCH:
             self.owner.scale_layers[self.layer_index] = self
             if self.owner.scale_stream is None:
                 self.owner.scale_stream = torch.cuda.Stream(device)
@@ -576,8 +616,6 @@ class Nvfp4CsfMoEMethod(FusedMoEMethodBase):
 
     def _hd_make_static(self, layer) -> int:
         """Move this layer from shared scratch to its own expanded scales; 1 if converted."""
-        from b12x.moe import fused_moe
-
         impl = self.prepared._impl
         old = (impl.w1_blockscale, impl.w2_blockscale)
         buffers = tuple(s.clone() for s in self.owner.scale_scratch)
@@ -590,25 +628,8 @@ class Nvfp4CsfMoEMethod(FusedMoEMethodBase):
             print(f"HD_CSF defer_skipped layer={self.layer_index} shared_scale_still_held", flush=True)
             return 0
         prepared = replace(self.prepared, _impl=repointed)
-        fused_moe.expand_scales(prepared)
-        if _HD_VERIFY and not _HD_CONVERTED:
-            # Scales must not depend on what the buffer held before: expand over a sentinel.
-            sentinel = tuple(
-                torch.full((o.numel() * o.element_size(),), 0xA5, dtype=torch.uint8, device=o.device)
-                .view(o.dtype)
-                .view_as(o)
-                for o in new
-            )
-            impl_decoder = repointed.nvfp4_csf
-            impl_decoder.decode_all(*sentinel)
-            torch.cuda.synchronize(new[0].device)
-            diff = sum(
-                int((a.view(torch.uint8) != b.view(torch.uint8)).sum())
-                for a, b in zip(new, sentinel, strict=True)
-            )
-            print(f"HD_CSF defer_verify layer={self.layer_index} differing_bytes={diff}", flush=True)
-            del sentinel
-        torch.cuda.synchronize(new[0].device)
+        if not _hd_expand_verified(prepared, self.layer_index):
+            return 0
         q = self.moe_quant_config
         if hasattr(q, "_w1") and hasattr(q, "_w2"):
             q._w1.scale, q._w2.scale = buffers
@@ -618,9 +639,10 @@ class Nvfp4CsfMoEMethod(FusedMoEMethodBase):
         self.prepared = prepared
         self.owner.scale_layers.pop(self.layer_index, None)
         self.owner.scale_prefetch = None
-        _HD_STATIC_PTRS.add(new[0].data_ptr())
+        self._hd_static_ptrs = (new[0].data_ptr(), new[1].data_ptr())
+        _HD_STATIC_METHODS[id(repointed.nvfp4_csf)] = self
         self._hd_static = True
-        _HD_CONVERTED.append(self)
+        _HD_CONVERTED.add(self)
         return 1
 
     def apply(

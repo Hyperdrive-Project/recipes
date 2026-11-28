@@ -20,15 +20,15 @@
 <rect x="24" y="340" width="144.5" height="22" rx="4" class="hi"/>
 <text x="176.5" y="356" font-size="13" class="lbl">Hyperdrive TRT-LLM: 77.8 output tok/s</text>
 <text x="836" y="348" font-size="30" text-anchor="end" class="big">2.13x</text>
-<text x="24" y="406" font-size="14" class="ttl">Nemotron Bolt · 1x DGX Spark · Flare · voice turn, lower is better</text>
+<text x="24" y="406" font-size="14" class="ttl">Nemotron Bolt · 1x DGX Spark · Flare · cached LLM response, lower is better</text>
 <rect x="24" y="416" width="160" height="22" rx="4" class="b"/>
-<text x="192" y="432" font-size="13" class="lbl">Stock Flare recipe: 0.219 s to first token</text>
+<text x="192" y="432" font-size="13" class="lbl">Stock Flare recipe: 0.219 s to first text</text>
 <rect x="24" y="444" width="61.4" height="22" rx="4" class="hi"/>
-<text x="93.4" y="460" font-size="13" class="lbl">Hyperdrive: 0.084 s to first token</text>
+<text x="93.4" y="460" font-size="13" class="lbl">Hyperdrive: 0.084 s to first text</text>
 <text x="836" y="452" font-size="30" text-anchor="end" class="big">2.6x</text>
 <text x="24" y="510" font-size="14" class="ttl">Qwen3.8 Flash-Next · 1x DGX Spark · 100K fill</text>
 <rect x="24" y="520" width="68.0" height="22" rx="4" class="b"/>
-<text x="100.0" y="536" font-size="13" class="lbl">next full-quality entry: 13.8</text>
+<text x="100.0" y="536" font-size="13" class="lbl">TensorFold FP4-Local: 13.8</text>
 <rect x="24" y="548" width="79.8" height="22" rx="4" class="hi"/>
 <text x="111.8" y="564" font-size="13" class="lbl">Hyperdrive + FancyCake 48: 16.2 tok/s (SparkBench)</text>
 <text x="836" y="556" font-size="30" text-anchor="end" class="big">+17%</text>

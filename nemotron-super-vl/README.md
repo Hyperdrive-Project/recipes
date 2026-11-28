@@ -40,15 +40,17 @@ IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 MODEL=super-vl-nvfp4-m4 \
   scripts/serve.sh configs/b300/hyperdrive-b300-v3.yaml configs/b300/hyperdrive-b300-v3.env    # or configs/b200/...-v3
 
 scripts/wait_ready.sh && scripts/aiperf_sweep.sh 8192 1024 "1 8 32 64 128 160"     # unique prompts
-python3 ../correctness/eval.py --tasks math,code,tools --reasoning on              # the quality gate
+scripts/aiperf_sweep.sh --headline 8192 1024 "160"         # B300; use 128 on B200
+# Set STOCK_REPORT to the JSON measured on the stock server with the same tasks and reasoning mode.
+python3 ../correctness/eval.py --label candidate --baseline "$STOCK_REPORT" --tasks math,code,tools --reasoning on              # the quality gate
 ```
 
 SGLang: [`configs/sglang/serve-b200.sh`](configs/sglang/serve-b200.sh) ([notes](docs/SGLANG.md)).
 vLLM: [`configs/vllm/serve-hyperdrive.sh`](configs/vllm/serve-hyperdrive.sh) ([notes](docs/VLLM.md)).
 
 The v2/v3 numbers were measured with these patches and configs applied by our cloud job scripts. The Docker image
-packages the same files, but the numbers haven't been re-measured through it yet. Every patch is env-gated: with
-no `NHD_*` variables set, the image behaves like stock TensorRT-LLM 1.4.0rc1.
+packages the same files, but the numbers haven't been re-measured through it yet. The tool parser fixes also apply with the performance switches off. Use the unmodified NVIDIA
+1.4.0rc1 image for the stock baseline.
 
 ## Upstream
 

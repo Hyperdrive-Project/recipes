@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
-  <img src="assets/banner-light.svg" alt="Hyperdrive. Compute at warp speed. 7,264 tok/s per GPU on B300; 5.0x the stock model-card recipe on B200; 2.13x the stock vLLM recipe on DGX Spark; 84 ms to first token for Bolt voice." width="100%">
+  <img src="assets/banner-light.svg" alt="Hyperdrive. Compute at warp speed. 7,264 tok/s per GPU on B300; 5.0x the stock model-card recipe on B200; 2.13x the stock vLLM recipe on DGX Spark; 84 ms to the first streamed text for Bolt voice." width="100%">
 </picture>
 
 <p align="center">
@@ -17,7 +17,7 @@ benchmark protocol and quality gate, so every number below can be checked from o
 
 <p align="center"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/highlights-dark.svg">
-  <img src="assets/highlights-light.svg" alt="Hyperdrive vs baseline: B300 7,264 tok/s per GPU; B200 TensorRT-LLM 5.0x the stock model-card recipe, B200 SGLang +58%, DGX Spark 2.13x the stock vLLM recipe, Bolt voice on Spark 2.6x faster first token, Qwen Flash-Next on Spark +17% at 100K" width="860">
+  <img src="assets/highlights-light.svg" alt="Hyperdrive vs baseline: B300 7,264 tok/s per GPU; B200 TensorRT-LLM 5.0x the stock model-card recipe, B200 SGLang +58%, DGX Spark 2.13x the stock vLLM recipe, Bolt voice on Spark 2.6x faster to first streamed text, Qwen Flash-Next on Spark +17% at 100K" width="860">
 </picture></p>
 
 ## At a glance
@@ -27,8 +27,8 @@ benchmark protocol and quality gate, so every number below can be checked from o
 | [Nemotron 3.5 Super VL](#nemotron-35-super-vl-120b-a12b-nvfp4) | B300 | TensorRT-LLM, vLLM | **7,264 tok/s per GPU** | **5.8x** the stock B200 recipe |
 | | B200 | TensorRT-LLM, SGLang, vLLM | **6,280 tok/s per GPU** | **5.0x** the stock recipe at its 32-user max (cache-assisted); SGLang **+58%** |
 | | DGX Spark | TensorRT-LLM | 77.8 tok/s at 8 users | up to **2.13x** the stock recipe |
-| [Nemotron 3.5 Bolt](#nemotron-35-bolt-real-time-voice) | DGX Spark | Flare | **0.084 s** to first token | **2.6x** faster first token |
-| [Qwen3.8 Flash-Next](#qwen38-flash-next-fp4-local) | DGX Spark | vLLM | **49.8 / 25.7 / 16.2 tok/s** (SparkBench) | fastest full-quality entry, **+10-17%** |
+| [Nemotron 3.5 Bolt](#nemotron-35-bolt-real-time-voice) | DGX Spark | Flare | **0.084 s** to first streamed text | **2.6x** faster to first streamed text |
+| [Qwen3.8 Flash-Next](#qwen38-flash-next-fp4-local) | DGX Spark | vLLM | **49.8 / 25.7 / 16.2 tok/s** (SparkBench) | **+10–17%** vs TensorFold FP4-Local |
 
 ## Quick start
 
@@ -47,6 +47,7 @@ Then check speed and quality on your own box:
 ```bash
 python3 correctness/eval.py --label mine --tasks math,code,tools --reasoning on      # quality gate
 nemotron-super-vl/scripts/aiperf_sweep.sh 8192 1024 "1 8 32 64 128"                # throughput, unique prompts
+nemotron-super-vl/scripts/aiperf_sweep.sh --headline 8192 1024 "160"                # B300 burst mean + sustained
 ```
 
 **Using a coding agent?** Tell it "set up the best Hyperdrive recipe for this machine". It can run
@@ -99,7 +100,7 @@ Folder: [`bolt-flare-voice/`](bolt-flare-voice/README.md)
 
 | Engine | Result | vs baseline | Quality | Run |
 |---|---|---|---|---|
-| NVIDIA Flare + Hyperdrive patches | **0.084 s** to first token, **~0.30 s** to first spoken phrase, 60.8 tok/s decode | **2.6x** faster first token, **~2x** faster first phrase, **+60%** decode vs the stock recipe | 48/50, 27-29/30, 11/11 | [`serve-bolt.sh`](bolt-flare-voice/serve/serve-bolt.sh) |
+| NVIDIA Flare + Hyperdrive patches | **0.084 s** to first streamed text, **~0.30 s** to the 15th content chunk, 60.8 tokens per GPU-active second | **2.6x** faster to first streamed text, **~2x** faster to the 15th chunk vs stock; 58.8 GPU-active tok/s at the prior verify width | 48/50, 27-29/30, 11/11 | [`serve-bolt.sh`](bolt-flare-voice/serve/serve-bolt.sh) |
 
 What makes it fast:
 - One-step prefill for short prompt tails.
@@ -117,17 +118,16 @@ Folder: [`qwen-flash-next/`](qwen-flash-next/README.md)
 
 | Engine | Result | vs baseline | Quality | Run |
 |---|---|---|---|---|
-| vLLM (eugr b12x) + Hyperdrive overlays + **FancyCake 48** | **SparkBench PBM 49.8 / 25.7 / 16.2 tok/s** at 4K / 50K / 100K (mean of 5) | **+9.7% / +13.7% / +17.4%** vs the next full-quality entry | GSM8K 49/50, HumanEval 28/30, tools 11/11 | [`serve.sh`](qwen-flash-next/serve.sh) |
+| vLLM (eugr b12x) + Hyperdrive overlays + **FancyCake 48** | **SparkBench PBM 49.8 / 25.7 / 16.2 tok/s** at 4K / 50K / 100K (mean of 5) | **+9.7% / +13.7% / +17.4%** vs the TensorFold FP4-Local entry | Optimized vs stock: GSM8K 98/100 vs 99/100, HumanEval 27/30 and tools 17/20 each | [`serve.sh`](qwen-flash-next/serve.sh) |
 
 What makes it fast:
 - A 34K-token MTP draft vocabulary and a recurrent-state checkpoint before each prompt end.
-- **FancyCake 48:** static NVFP4 expert scales, worth 5.2% faster decode at the same quality.
+- **FancyCake 48:** static NVFP4 expert scales, 4.9% shorter time between streamed chunks in the archived deferred-and-free configuration.
 
 > **FancyCake kernels.** FancyCake 48 comes from FancyCake, a forthcoming Hyperdrive project for kernel work. This recipe
 > ships the finished kernel change only; the tool itself is not part of this repo.
 
-It's the fastest full-quality (FP4-Local, all 10 experts) Flash-Next entry on DGX Spark in SparkBench PBM, but not the
-fastest build overall. A reduced INT4 build (50.2 / 26.6 / 15.4) leads at 4K and 50K. That build routes 5 experts per
+The November 10 comparison used FP4-Local with all 10 experts. A reduced INT4 build (50.2 / 26.6 / 15.4) leads at 4K and 50K. That build routes 5 experts per
 token instead of 10, which may cost accuracy; no accuracy results are published for it.
 
 ## How we measure
@@ -146,8 +146,7 @@ token instead of 10, which may cost accuracy; no accuracy results are published 
 
 Two more Hyperdrive projects are on the way.
 
-**FancyCake** · finds your GPU and model, then optimizes their kernels automatically. Its first kernel already ships in the Qwen recipe above (5.2% faster
-decode, same quality). Much more is coming.
+**FancyCake** · finds your GPU and model, then optimizes their kernels automatically. Its first kernel already ships in the Qwen recipe above (4.9% shorter inter-chunk time in the archived deferred-and-free run). Much more is coming.
 
 **Hyperspeed** · video diffusion at warp speed. **4-5x faster than stock LTX-2.5** for 1080p clips on one RTX 5090.
 

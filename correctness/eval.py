@@ -14,8 +14,8 @@ Tasks (temperature 0 unless noted; reasoning mode recorded):
                reference (correctness/reference/<name>.json); logprob drift when both sides have logprobs
   needle       needle retrieval at 4K/8K/16K/32K prompt tokens x depths 10/50/90%
 
-Output: correctness/results/<run_id>.json with per-item details and a `quality` dict (the
-no-regression gate).
+Output: correctness/results/<run_id>.json with per-item grades and a `gate` status.
+Use --baseline with a complete matched stock run to check for regressions.
 
   python3 correctness/eval.py --label trtllm-official --reasoning off
   python3 correctness/eval.py --label baseline --save-reference baseline
@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import threading
@@ -40,13 +41,13 @@ sys.path.insert(0, str(ROOT))
 
 from benchmarks.common import (REASONING_MODES, HTTPError, git_info, gpu_lock, guess_framework,  # noqa: E402
                                http_post_json, make_run_id, server_identity, sha256_file, utc_now_iso)
+from correctness import gate
 from correctness import graders as G  # noqa: E402
 from correctness import tasks as T  # noqa: E402
 
-SCHEMA = "nemotron-hyperdrive/correctness/v1"
+SCHEMA = "nemotron-hyperdrive/correctness/v2"
 RESULTS_DIR = ROOT / "correctness" / "results"
 REFERENCE_DIR = ROOT / "correctness" / "reference"
-DRYRUN_DIR = Path("/tmp/nemotron-hyperdrive-dryrun")
 ALL_TASKS = ["math", "code", "tools", "image", "determinism", "needle"]
 GATED_TASKS = ["math", "code", "tools", "image", "needle"]
 
@@ -55,6 +56,8 @@ def strip_think(text: str) -> str:
     """If the server has no reasoning parser, drop a leading <think>...</think> block from content."""
     if text and "</think>" in text:
         return text.rsplit("</think>", 1)[1]
+    if (text or "").lstrip().startswith("<think>"):
+        return ""
     return text or ""
 
 
@@ -63,9 +66,7 @@ class Evaluator:
         self.args = args
         self.base_url = base_url.rstrip("/")
         self.ident = server_identity(self.base_url)
-        if "model_id" not in self.ident:
-            raise SystemExit(f"server at {self.base_url} not reachable: {self.ident.get('error')}")
-        self.model = self.ident["model_id"]
+        self.model = self.ident.get("model_id")
         self.tkw = dict(REASONING_MODES[args.reasoning])
         self._tok = None
         self._tok_lock = threading.Lock()
@@ -92,19 +93,45 @@ class Evaluator:
         if self.args.seed is not None:
             body["seed"] = self.args.seed
         body.update({k: v for k, v in extra.items() if v is not None})
+        request_stamp = {"request_sha256": gate.fingerprint(body)}
         t0 = time.monotonic()
         try:
             r = http_post_json(self.base_url + "/v1/chat/completions", body, timeout=self.args.timeout)
         except HTTPError as e:
-            return {"error": str(e), "status": e.status, "latency_s": time.monotonic() - t0}
+            return {**request_stamp, "error": str(e), "status": e.status, "latency_s": time.monotonic() - t0}
         except Exception as e:  # noqa: BLE001
-            return {"error": f"{type(e).__name__}: {e}", "latency_s": time.monotonic() - t0}
-        ch = (r.get("choices") or [{}])[0]
-        msg = ch.get("message") or {}
-        return {"content": msg.get("content") or "", "reasoning": msg.get("reasoning_content") or msg.get("reasoning") or "",
-                "message": msg, "finish_reason": ch.get("finish_reason"), "usage": r.get("usage") or {},
-                "logprobs": ((ch.get("logprobs") or {}).get("content")) if isinstance(ch.get("logprobs"), dict) else None,
-                "latency_s": time.monotonic() - t0}
+            return {**request_stamp, "error": f"{type(e).__name__}: {e}", "latency_s": time.monotonic() - t0}
+        stamp = {**request_stamp, "latency_s": time.monotonic() - t0}
+        choices = r.get("choices") if isinstance(r, dict) else None
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            return {**stamp, "error": "response must contain exactly one valid chat choice"}
+        ch = choices[0]
+        msg = ch.get("message")
+        if not isinstance(msg, dict):
+            return {**stamp, "error": "choice has no message object"}
+        if msg.get("role", "assistant") != "assistant" or ch.get("finish_reason") in ("error", "content_filter"):
+            return {**stamp, "error": "invalid assistant role or failed completion", "finish_reason": ch.get("finish_reason")}
+        content = msg.get("content")
+        calls = msg.get("tool_calls")
+        if content is not None and not isinstance(content, str):
+            return {**stamp, "error": "assistant content is not text"}
+        if calls is not None and (not isinstance(calls, list) or any(
+                not isinstance(c, dict) or not isinstance(c.get("function"), dict)
+                or not isinstance(c["function"].get("name"), str) or not c["function"]["name"].strip()
+                for c in calls)):
+            return {**stamp, "error": "malformed tool_calls"}
+        if ch.get("finish_reason") == "tool_calls" and not calls:
+            return {**stamp, "error": "tool-call completion has no calls"}
+        if not strip_think(content or "").strip() and not (calls and extra.get("tools")):
+            return {**stamp, "error": "empty assistant answer", "finish_reason": ch.get("finish_reason")}
+        usage = r.get("usage")
+        if usage is not None and (not isinstance(usage, dict) or any(
+                type(usage[k]) is not int or usage[k] < 0
+                for k in ("prompt_tokens", "completion_tokens") if k in usage)):
+            return {**stamp, "error": "invalid token usage"}
+        return {**stamp, "content": content or "", "reasoning": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                "message": msg, "finish_reason": ch.get("finish_reason"), "usage": usage or {},
+                "logprobs": ((ch.get("logprobs") or {}).get("content")) if isinstance(ch.get("logprobs"), dict) else None}
 
     def pmap(self, fn: Callable[[Any], dict[str, Any]], items: list[Any], workers: int | None = None) -> list[dict[str, Any]]:
         with ThreadPoolExecutor(max_workers=max(1, workers or self.args.parallel)) as ex:
@@ -118,13 +145,16 @@ class Evaluator:
 
     @staticmethod
     def _base(r: dict[str, Any]) -> dict[str, Any]:
-        return {"error": r.get("error"), "finish_reason": r.get("finish_reason"),
+        return {"request_sha256": r.get("request_sha256"), "error": r.get("error"), "finish_reason": r.get("finish_reason"),
                 "completion_tokens": (r.get("usage") or {}).get("completion_tokens"),
                 "prompt_tokens": (r.get("usage") or {}).get("prompt_tokens"), "latency_s": r.get("latency_s")}
 
     @staticmethod
     def _score(items: list[dict[str, Any]], key: str = "correct") -> dict[str, Any]:
         n = len(items)
+        for item in items:
+            if item.get("error"):
+                item[key] = False
         c = sum(1 for i in items if i.get(key))
         return {"n": n, "correct": c, "accuracy": (c / n) if n else None,
                 "errors": sum(1 for i in items if i.get("error")),
@@ -138,7 +168,7 @@ class Evaluator:
             r = self.chat([{"role": "user", "content": T.MATH_PROMPT.format(question=it["question"])}], self._mt("math"))
             gold = G.gsm8k_gold(it["answer"])
             pred, how = G.extract_number(strip_think(r.get("content", "")))
-            return {"id": f"gsm8k-{it['_index']}", **self._base(r), "gold": str(gold), "pred": str(pred),
+            return {"id": f"gsm8k-{it['_index']}", **self._base(r), "case_sha256": gate.fingerprint(it), "gold": str(gold), "pred": str(pred),
                     "extraction": how, "correct": G.numbers_equal(pred, gold),
                     "response": strip_think(r.get("content", ""))[-600:]}
         return self._score(self.pmap(one, data))
@@ -151,7 +181,9 @@ class Evaluator:
             code = G.extract_code(strip_think(r.get("content", "")))
             res = G.run_sandboxed(G.build_program(it["prompt"], code, it["test"], it["entry_point"]),
                                   timeout_s=self.args.code_timeout) if not r.get("error") else {"status": "no-response"}
-            return {"id": it["task_id"], **self._base(r), "status": res["status"], "correct": res["status"] == "passed",
+            if res["status"] == "infrastructure-error":
+                r["error"] = f"code grader infrastructure: {res.get('stderr_tail', '')[-200:]}"
+            return {"id": it["task_id"], **self._base(r), "case_sha256": gate.fingerprint(it), "status": res["status"], "correct": res["status"] == "passed",
                     "stderr_tail": res.get("stderr_tail", "")[-300:], "code": code[:2000]}
         out = self._score(self.pmap(one, data))
         out["pass_at_1"] = out["accuracy"]
@@ -174,7 +206,9 @@ class Evaluator:
                 calls = G.parse_xml_tool_calls(strip_think(r.get("content", "")), case["tools"])
                 parsed_by = "client-xml-fallback" if calls else "none"
             g = G.grade_tool_case(calls, case["expect"])
-            return {"id": case["id"], **self._base(r), **g, "tool_choice": mode, "parsed_by": parsed_by,
+            if r.get("error"):
+                g.update(correct=False, name_ok=False, args_ok=False)
+            return {"id": case["id"], **self._base(r), "case_sha256": gate.fingerprint(case), **g, "tool_choice": mode, "parsed_by": parsed_by,
                     "calls": calls, "expected": case["expect"], "content": strip_think(r.get("content", ""))[:300]}
         out = self._score(self.pmap(one, cases))
         out["name_accuracy"] = sum(1 for i in out["items"] if i.get("name_ok")) / max(1, out["n"])
@@ -191,7 +225,7 @@ class Evaluator:
             r = self.chat(msgs, self._mt("image"))
             ans = strip_think(r.get("content", ""))
             ok = G.short_answer_ok(ans, case["expected"], case["kind"], case.get("alternatives"))
-            return {"id": case["id"], **self._base(r), "expected": case["expected"], "answer": ans[:200], "correct": ok}
+            return {"id": case["id"], **self._base(r), "case_sha256": gate.fingerprint(case), "expected": case["expected"], "answer": ans[:200], "correct": ok}
         out = self._score(self.pmap(one, cases, workers=1))  # concurrent image requests hang TRT-LLM (RESEARCH_LOG 2026-10-21)
         out["image_sha256"] = {k: hashlib.sha256(v).hexdigest() for k, v in imgs.items()}
         return out
@@ -213,7 +247,11 @@ class Evaluator:
             r = self.chat(p["messages"], self._mt("needle"))
             ans = strip_think(r.get("content", ""))
             ok = G.short_answer_ok(ans, case["expected"], "code")
-            return {"id": case["id"], **self._base(r), "length": case["length"], "depth": case["depth"],
+            counts = (p["prompt_tokens"], (r.get("usage") or {}).get("prompt_tokens"))
+            if not r.get("error") and (not p["exact"] or any(n != case["length"] for n in counts)):
+                r["error"] = f"expected {case['length']} prompt tokens; local={counts[0]}, server={counts[1]}"
+                ok = False
+            return {"id": case["id"], **self._base(r), "case_sha256": gate.fingerprint(case), "length": case["length"], "depth": case["depth"],
                     "prompt_tokens_local": p["prompt_tokens"], "exact": p["exact"],
                     "expected": case["expected"], "answer": ans[:200], "correct": ok}
         out = self._score(self.pmap(one, cases))
@@ -227,20 +265,26 @@ class Evaluator:
         prompts = self._limit(T.DETERMINISM_PROMPTS)
         tkw = dict(REASONING_MODES["off"])
         mt = T.MAX_TOKENS["determinism"]["off"]
-        lp_ok = [not self.args.no_logprobs]
+        want_logprobs = not self.args.no_logprobs
 
         def one(pr: dict[str, str]) -> dict[str, Any]:
             msgs = [{"role": "user", "content": pr["prompt"]}]
-            r = self.chat(msgs, mt, tkw=tkw, logprobs=True if lp_ok[0] else None)
-            if r.get("error") and lp_ok[0] and r.get("status") == 400:
-                lp_ok[0] = False
+            r = self.chat(msgs, mt, tkw=tkw, logprobs=True if want_logprobs else None)
+            if r.get("error") and want_logprobs and r.get("status") == 400:
                 r = self.chat(msgs, mt, tkw=tkw)
             text = r.get("content", "")
             tok = self.tok
-            ids = tok.encode(text) if tok else text.split()
-            lps = r.get("logprobs") or None
-            return {"id": pr["id"], **self._base(r), "text": text, "token_ids": ids,
-                    "token_source": "local-tokenizer" if tok else "whitespace",
+            ids = tok.encode(text) if tok else []
+            lps = r.get("logprobs") or []
+            if not all(isinstance(entry, dict) and isinstance(entry.get("token"), str)
+                       and (entry.get("logprob") is None or isinstance(entry["logprob"], (int, float))
+                            and math.isfinite(entry["logprob"])) for entry in lps):
+                r["error"] = "malformed logprob token sequence"
+                lps = []
+            if not ids and not lps and not r.get("error"):
+                r["error"] = "determinism requires a local tokenizer or server logprob tokens"
+            return {"id": pr["id"], **self._base(r), "case_sha256": gate.fingerprint(pr), "text": text, "token_ids": ids,
+                    "token_source": "local-tokenizer" if tok else "server-logprob-tokens",
                     "server_tokens": [e.get("token") for e in lps] if lps else None,
                     "server_logprobs": [e.get("logprob") for e in lps] if lps else None}
         items = self.pmap(one, prompts)
@@ -292,8 +336,10 @@ class Evaluator:
             ts = time.monotonic()
             print(f"[eval] {name} ...", flush=True)
             try:
+                if not self.model:
+                    raise ValueError(f"model discovery failed at {self.base_url}: {self.ident.get('error', 'missing model ID')}")
                 res[name] = getattr(self, f"task_{name}")()
-            except FileNotFoundError as e:
+            except Exception as e:
                 res[name] = {"n": 0, "accuracy": None, "skipped": str(e), "items": []}
             res[name]["duration_s"] = time.monotonic() - ts
             acc = res[name].get("accuracy", res[name].get("token_match_rate_mean"))
@@ -305,33 +351,42 @@ class Evaluator:
             "image_tag": a.image_tag, "config": {"path": a.config, "sha256": sha256_file(a.config) if a.config else None},
             "notes": a.notes, "git": git_info(), "server": self.ident, "dry_run": dry_run,
             "reasoning_mode": a.reasoning, "chat_template_kwargs": self.tkw,
-            "sampling": {"temperature": 0.0, "seed": a.seed, "max_tokens": {k: self._mt(k) for k in task_names},
+            "sampling": {"temperature": 0.0, "seed": a.seed, "parallel": a.parallel,
+                         "code_timeout": a.code_timeout if "code" in task_names else None, "max_tokens": {k: self._mt(k) for k in task_names},
                          "determinism": "reasoning off, 128 tokens, temperature 0"},
             "limit": a.limit, "started_utc": started, "finished_utc": utc_now_iso(),
             "duration_s": time.monotonic() - t0,
             "data_manifest": json.loads(manifest.read_text()) if manifest.exists() else None,
             "data_manifest_sha256": sha256_file(manifest) if manifest.exists() else None,
-            "tasks": res,
+            "requested_tasks": task_names, "tasks": res,
             "quality": {k: res[k].get("accuracy") for k in GATED_TASKS if k in res and res[k].get("n")},
             "determinism": {k: res["determinism"].get(k) for k in ("token_match_rate_mean", "exact_match_frac",
                                                                    "logprob_abs_diff_mean", "reference")}
             if "determinism" in res else None,
             "notes_runtime": self.notes,
         }
+        baseline = getattr(a, "baseline", None)
+        summary["gate"] = gate.compare(summary, baseline)
+        if summary["gate"]["status"] == "invalid":
+            summary["quality"] = {}
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"{run_id}.json"
-        path.write_text(json.dumps(summary, indent=1) + "\n")
+        if baseline and path.resolve() == Path(baseline).resolve():
+            raise ValueError("the candidate report would overwrite its own baseline")
+        print(f"[eval] gate={summary['gate']['status']}", flush=True)
+        gate.write_json(path, summary)
         summary["_path"] = str(path)
-        if a.save_reference and "determinism" in res:
+        if a.save_reference and "determinism" in res and summary["gate"]["status"] in ("measured", "passed"):
             ref_dir = Path(a.reference_dir)
             ref_dir.mkdir(parents=True, exist_ok=True)
             ref_path = ref_dir / f"{a.save_reference}.json"
-            if ref_path.exists() and not a.overwrite_reference:
-                print(f"[eval] reference {ref_path} exists; not overwriting (use --overwrite-reference)")
+            try:
+                gate.write_json(ref_path, {"label": a.label, "run_id": run_id, "created_utc": utc_now_iso(),
+                                           "server": self.ident, "items": res["determinism"]["items"]},
+                                overwrite=a.overwrite_reference)
+            except FileExistsError:
+                print(f"[eval] reference {ref_path} exists; use --overwrite-reference to replace it")
             else:
-                ref_path.write_text(json.dumps({"label": a.label, "run_id": run_id, "created_utc": utc_now_iso(),
-                                                "server": self.ident, "items": res["determinism"]["items"]},
-                                               indent=1) + "\n")
                 print(f"[eval] saved determinism reference -> {ref_path}")
         print(f"[eval] quality={json.dumps({k: (round(v, 4) if v is not None else None) for k, v in summary['quality'].items()})} -> {path}")
         return summary
@@ -415,8 +470,9 @@ def self_test(args: argparse.Namespace) -> int:
 
     print("[self-test] needle prompt")
     try:
-        from benchmarks.textgen import ChatTokenizer, build_exact_prompt
-        tok = ChatTokenizer(args.tokenizer)
+        from benchmarks.mock_server import mock_tokenizer
+        from benchmarks.textgen import build_exact_prompt
+        tok = mock_tokenizer(args.tokenizer)
         case = T.needle_case(4096, 0.5, 0)
         p = build_exact_prompt(tok, 4096, "text", case["seed"], REASONING_MODES["off"],
                                make_content=lambda b: T.insert_needle(b, case["needle"], 0.5) + "\n\n" + case["question"])
@@ -433,9 +489,10 @@ def self_test(args: argparse.Namespace) -> int:
 # ============================================================================ dry run (mock server)
 def dry_run(args: argparse.Namespace) -> int:
     from benchmarks import mock_server
-    from benchmarks.textgen import resolve_tokenizer_dir
-    tok_dir = resolve_tokenizer_dir(args.tokenizer)
-    ref_dir = DRYRUN_DIR / "reference"
+    import tempfile
+    tokenizer_args = ["--tokenizer", args.tokenizer] if args.tokenizer else []
+    run_dir = Path(tempfile.mkdtemp(prefix="hyperdrive-eval-"))
+    ref_dir = run_dir / "reference"
     fails: list[str] = []
 
     def check(c: bool, m: str) -> None:
@@ -444,18 +501,20 @@ def dry_run(args: argparse.Namespace) -> int:
             print("  FAIL:", m)
 
     def run_once(noise: int, save: str | None) -> dict[str, Any]:
-        margs = mock_server.build_parser().parse_args(["--port", "0", "--tokenizer", tok_dir, "--time-scale", "0.02",
+        margs = mock_server.build_parser().parse_args(["--port", "0", *tokenizer_args, "--time-scale", "0.02",
                                                        "--noise-seed", str(noise)])
         srv = mock_server.make_server(margs)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             a = argparse.Namespace(**vars(args))
-            a.label, a.limit, a.needle_lengths, a.tokenizer = f"dryrun-eval-n{noise}", 3, "4k,8k", tok_dir
+            a.label, a.limit, a.needle_lengths = f"dryrun-eval-n{noise}", 3, "4k,8k"
             a.reference_dir, a.reference, a.save_reference, a.overwrite_reference = str(ref_dir), "dryrun", save, True
             ev = Evaluator(a, f"http://127.0.0.1:{srv.server_address[1]}")
-            return ev.run(ALL_TASKS, make_run_id(a.label), DRYRUN_DIR, dry_run=True)
+            ev._tok = mock_server.mock_tokenizer(a.tokenizer)
+            return ev.run(ALL_TASKS, make_run_id(a.label), run_dir, dry_run=True)
         finally:
             srv.shutdown()
+            srv.server_close()
 
     s1 = run_once(0, "dryrun")
     for t in ALL_TASKS:
@@ -494,6 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--code-timeout", type=float, default=15.0)
     p.add_argument("--max-tokens-scale", type=float, default=1.0)
     p.add_argument("--needle-lengths", default="4k,8k,16k,32k")
+    p.add_argument("--baseline", help="complete stock evaluation JSON for a matched no-regression comparison")
     p.add_argument("--reference", default="baseline", help="determinism reference name to diff against")
     p.add_argument("--reference-dir", default=str(REFERENCE_DIR))
     p.add_argument("--save-reference", default=None, help="store this run's greedy outputs as reference NAME")
@@ -518,12 +578,18 @@ def main() -> None:
         p.error("--label is required (or set HD_LABEL)")
     names = [t.strip() for t in args.tasks.split(",") if t.strip()]
     bad = [t for t in names if t not in ALL_TASKS]
+    if not names or len(set(names)) != len(names):
+        p.error("--tasks must select one or more distinct tasks")
+    if args.limit is not None and args.limit < 1:
+        p.error("--limit must be positive")
     if bad:
         p.error(f"unknown task(s) {bad}; choose from {ALL_TASKS}")
     run_id = args.run_id or make_run_id(args.label)
     out_dir = Path(args.out_dir) if args.out_dir else RESULTS_DIR
     with gpu_lock(enabled=not args.no_lock, timeout_s=args.lock_timeout):
-        Evaluator(args, args.base_url).run(names, run_id, out_dir)
+        summary = Evaluator(args, args.base_url).run(names, run_id, out_dir)
+    if summary["gate"]["status"] not in ("measured", "passed"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

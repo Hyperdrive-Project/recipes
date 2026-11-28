@@ -12,6 +12,8 @@ Those numbers are labeled *cache-assisted*. Don't compare them with unique-promp
 runs used the same config, env and patches, applied by our cloud job scripts; the Docker path below packages them,
 but the number has not yet been re-measured end to end through it.
 
+The headline protocol uses `scripts/aiperf_sweep.sh --headline 8192 1024 "160"` on B300 or `"128"` on B200. For each concurrency C it runs an independent warm-up point, three bursts of 2C measured requests, and one sustained point of 8C. Every point uses a fresh seed, C warm-up requests and N+C synthetic dataset entries. The command writes the validated burst mean and sustained rate to a JSON summary. The standard curve uses one point per concurrency. `UNIQUE=0` selects the historical replay protocol for that curve.
+
 ## Nemotron 3.5 Super VL (NVFP4, all experts, lossless speculation)
 
 | Recipe | Hardware | Result | Quality (math / code / tools) | Measured | Status |
@@ -65,7 +67,8 @@ scripts/serve.sh configs/b200/hyperdrive-b200.yaml configs/b200/hyperdrive-b200.
 scripts/serve.sh configs/spark/hyperdrive-spark.yaml configs/spark/hyperdrive-spark.env
 
 scripts/wait_ready.sh && scripts/aiperf_sweep.sh 8192 1024 "1 8 16 32 64 128 160"   # unique prompts by default
-python3 ../correctness/eval.py --tasks math,code,tools --reasoning on                 # the quality gate
+# Set STOCK_REPORT to the JSON measured on the stock server with the same tasks and reasoning mode.
+python3 ../correctness/eval.py --label candidate --baseline "$STOCK_REPORT" --tasks math,code,tools --reasoning on                 # the quality gate
 ```
 
 The first v2/v3 start compiles the CAKE kernels into `./cache` (mounted at `/cache`); later starts reuse them. Every
@@ -82,9 +85,9 @@ Cached voice turn, reasoning off, one DGX Spark; baseline = the stock Flare reci
 
 | Metric | Stock recipe | Hyperdrive | Measured | Status |
 |---|---|---|---|---|
-| First token | 0.219 s | **0.084 s** | 2026-10-24 to 10-26 PDT | Measured as is (patch series `flare-bolt-robot`) |
-| First spoken phrase | 0.59 s | **~0.30 s** | same | same |
-| Decode (held-out voice turns) | 37.9 tok/s | **60.8 tok/s** (verify width 4) | 2026-10-25 | same |
+| First nonempty response chunk | 0.219 s | **0.084 s** | 2026-10-24 to 10-26 PDT | Measured as is (patch series `flare-bolt-robot`) |
+| 15th nonempty content chunk (LLM stream) | 0.59 s | **~0.30 s** | same | same |
+| Decode during speculative GPU work (held-out voice turns) | 58.8 tok/s (prior verify width) | **60.8 tok/s** (verify width 4) | 2026-10-25 | same |
 | AIPerf 4K / 1K, 1 user | 71.6 | 73.6 | 2026-10-24 | same |
 
 Quality, reasoning on: math 48/50, code 27-29/30, tools 11/11; lm-eval GSM8K 0.956, HumanEval 0.970, needle 15/15 to
@@ -95,10 +98,10 @@ but not measured. Run: [`bolt-flare-voice/`](bolt-flare-voice/README.md).
 
 | Recipe | Result | Quality | Measured | Status |
 |---|---|---|---|---|
-| **eugr vLLM b12x + Hyperdrive overlays + FancyCake 48** (the default) | **SparkBench PBM 49.8 / 25.7 / 16.2 tok/s** at 4K / 50K / 100K, mean of 5 repeats | GSM8K 49/50, HumanEval 28/30, tools 11/11, needle 9/9 (reasoning on, without FancyCake 48); FancyCake 48 vs stock: GSM8K 98/100 vs 99/100, HumanEval 27/30 and tools 17/20 both equal | 2026-11-10 5:45-6:07 PM | Measured as is |
+| **eugr vLLM b12x + Hyperdrive overlays + FancyCake 48** (the default) | **SparkBench PBM 49.8 / 25.7 / 16.2 tok/s** at 4K / 50K / 100K, mean of 5 repeats | GSM8K 49/50, HumanEval 28/30, tools 11/11, needle 9/9 through 61,618 actual prompt tokens (October sample, reasoning on, without FancyCake 48); FancyCake 48 vs stock: GSM8K 98/100 vs 99/100, HumanEval 27/30 and tools 17/20 both equal | 2026-11-10 5:45-6:07 PM | Archived run before per-layer verification |
 | Same without FancyCake 48 (`FANCYCAKE=0`, the 2026-10-30 SparkBench submission) | 4K 47.2 single run (43.3 mean of 3 runs without warm-up), 50K 24.6, 100K 15.5 (3-run means); not re-run with the 5-repeat method | as above | 2026-10-30 | Measured as is |
 
 Run: [`qwen-flash-next/serve.sh`](qwen-flash-next/serve.sh) (FancyCake 48 on by default, `FANCYCAKE=0` for the
-Oct 30 submitted config). FancyCake 48 alone: decode 53.95 vs 56.88 ms per step (5.2% faster, single user), and it trades
+Oct 30 submitted config). FancyCake 48 alone: 54.10 vs 56.88 ms between streamed chunks (4.9% lower, single user, deferred and free), and it trades
 KV cache for that speed; details in
 [`qwen-flash-next/fancycake-48/`](qwen-flash-next/fancycake-48/README.md).

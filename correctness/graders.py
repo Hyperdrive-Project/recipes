@@ -10,14 +10,14 @@
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
+import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -84,11 +84,12 @@ _r.setrlimit(_r.RLIMIT_AS, ({mem}, {mem}))
 _r.setrlimit(_r.RLIMIT_CPU, ({cpu}, {cpu} + 1))
 _r.setrlimit(_r.RLIMIT_FSIZE, (16 << 20, 16 << 20))
 _r.setrlimit(_r.RLIMIT_CORE, (0, 0))
+_r.setrlimit(_r.RLIMIT_NPROC, (16, 16))
 import builtins as _b, os as _os, shutil as _sh, subprocess as _sp, socket as _so, faulthandler as _fh
 def _blocked(*a, **k):
     raise PermissionError("blocked by hyperdrive sandbox")
 _so.socket = _blocked; _so.create_connection = _blocked; _so.socketpair = _blocked; _so.getaddrinfo = _blocked
-for _n in ("system", "kill", "killpg", "fork", "forkpty", "execv", "execve", "execvp", "execvpe", "spawnv",
+for _n in ("_exit", "system", "kill", "killpg", "fork", "forkpty", "execv", "execve", "execvp", "execvpe", "spawnv",
            "remove", "unlink", "rmdir", "removedirs", "rename", "renames", "truncate", "putenv", "chmod",
            "chown", "setuid", "setgid"):
     if hasattr(_os, _n):
@@ -100,53 +101,78 @@ del _b, _os, _sh, _sp, _so, _fh, _r
 """
 
 
-_UNSHARE: bool | None = None
+_WORKER = r"""
+import json, subprocess, sys, tempfile
+source = sys.stdin.read()
+with tempfile.TemporaryFile() as log:
+    child = subprocess.run([sys.executable, "-I", "-B", "-c", source],
+                           stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    log.seek(max(0, log.tell() - 600))
+    print(json.dumps({"returncode": child.returncode, "stderr_tail": log.read().decode(errors="replace")}))
+"""
 
-
-def netns_available() -> bool:
-    """True if `unshare -rn` works for this user (unprivileged user+net namespace)."""
-    global _UNSHARE
-    if _UNSHARE is None:
+@functools.lru_cache(maxsize=1)
+def sandbox_command() -> tuple[str, ...]:
+    """Select a working OS boundary before sending it any generated code."""
+    if sys.platform.startswith("linux") and shutil.which("bwrap"):
+        cmd = ["bwrap", "--unshare-all", "--new-session", "--die-with-parent", "--cap-drop", "ALL",
+               "--clearenv", "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
+               "--symlink", "usr/bin", "/bin"]
+        for directory in ("/lib", "/lib64"):
+            if os.path.exists(directory):
+                cmd += ["--ro-bind", os.path.realpath(directory), directory]
+        cmd += ["--proc", "/proc", "--dev", "/dev", "--size", str(32 << 20), "--tmpfs", "/tmp",
+                "--chdir", "/tmp", "--setenv", "HOME", "/tmp", "/usr/bin/python3"]
         try:
-            _UNSHARE = shutil.which("unshare") is not None and subprocess.run(
-                ["unshare", "-rn", "true"], capture_output=True, timeout=5).returncode == 0
-        except Exception:
-            _UNSHARE = False
-    return _UNSHARE
+            if subprocess.run(cmd + ["-I", "-c", "pass"], capture_output=True, timeout=5).returncode == 0:
+                return tuple(cmd)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if shutil.which("docker"):
+        return ("docker",)
+    return ()
 
 
 def sandbox_method() -> str:
-    return ("unshare-netns + python guard + rlimits" if netns_available()
-            else "python guard (socket/os/subprocess blocked) + rlimits (no unprivileged netns on this host)")
+    cmd = sandbox_command()
+    return cmd[0] if cmd else "unavailable"
 
 
 def run_sandboxed(program: str, timeout_s: float = 15.0, mem_mb: int = 2048) -> dict[str, Any]:
-    """Execute untrusted Python in a fresh temp dir: `python -I -B`, empty env, CPU/AS/FSIZE rlimits set by
-    the child itself (no preexec_fn, so safe with threads), a guard that blocks sockets/subprocess/destructive
-    os calls, and the child's own process group killed on timeout."""
-    tmp = tempfile.mkdtemp(prefix="hd-sandbox-")
-    path = os.path.join(tmp, "prog.py")
-    with open(path, "w") as f:
-        f.write(_GUARD.format(mem=mem_mb << 20, cpu=int(timeout_s) + 1) + "\n" + program)
-    cmd = [sys.executable, "-I", "-B", path]
-    if netns_available():
-        cmd = ["unshare", "-rn", *cmd]
-    env = {"PATH": "/usr/bin:/bin", "HOME": tmp, "PYTHONHASHSEED": "0", "LANG": "C.UTF-8"}
+    cmd = list(sandbox_command())
+    if not cmd:
+        return {"status": "infrastructure-error", "stderr_tail": "Linux bubblewrap or Docker is required"}
+    container = None
+    if cmd == ["docker"]:
+        container = "hd-grader-" + uuid.uuid4().hex
+        cmd += ["run", "--rm", "--name", container, "--pull=never", "-i", "--network=none", "--read-only",
+                "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=16", "--user=65534:65534",
+                "--memory", f"{mem_mb}m", "--cpus=1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+                "--workdir=/tmp", "--log-driver=none", "python:3.12-alpine", "python3"]
+    # Only reaching the end of the checks can produce the success status. A candidate that exits early fails.
+    source = (_GUARD.format(mem=mem_mb << 20, cpu=max(1, int(timeout_s) + 1))
+              + "\ntry:\n    exec(compile(" + repr(program) + ", '<solution>', 'exec'), {})"
+              + "\nexcept SystemExit:\n    raise RuntimeError('solution exited before the checks completed')"
+              + "\nraise SystemExit(42)\n")
     try:
-        p = subprocess.Popen(cmd, cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             start_new_session=True)
-        try:
-            out, err = p.communicate(timeout=timeout_s)
-            status = "passed" if p.returncode == 0 else "failed"
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)  # only the sandbox child's own process group
-            out, err = p.communicate()
-            status = "timeout"
-        return {"status": status, "returncode": p.returncode, "stderr_tail": (err or "")[-600:],
-                "stdout_tail": (out or "")[-200:]}
+        result = subprocess.run(cmd + ["-I", "-B", "-c", _WORKER], input=source, capture_output=True,
+                                text=True, timeout=timeout_s, start_new_session=True)
+        if result.returncode:
+            return {"status": "infrastructure-error", "stderr_tail": result.stderr[-600:]}
+        report = json.loads(result.stdout)
+        report["status"] = "passed" if report["returncode"] == 42 else "failed"
+        return report
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "stderr_tail": "wall time exceeded"}
+    except (OSError, ValueError, KeyError) as exc:
+        return {"status": "infrastructure-error", "stderr_tail": str(exc)[-600:]}
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
+        if container:
+            # Also clean up a container whose attached client was interrupted by the wall timeout.
+            try:
+                subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=8)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 # ----------------------------------------------------------------------------- tools
 _TC_BLOCK = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*</tool_call>", re.S)

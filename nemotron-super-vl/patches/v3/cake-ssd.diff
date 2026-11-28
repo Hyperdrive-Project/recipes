@@ -2,22 +2,26 @@ diff --git a/tensorrt_llm/_torch/modules/mamba/mamba2_metadata.py b/tensorrt_llm
 index b62bf15..2df7f8e 100644
 --- a/tensorrt_llm/_torch/modules/mamba/mamba2_metadata.py
 +++ b/tensorrt_llm/_torch/modules/mamba/mamba2_metadata.py
-@@ -26,6 +26,8 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import \
+@@ -26,6 +26,13 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import \
      CUDA_GRAPH_DUMMY_REQUEST_ID
  from tensorrt_llm._utils import prefer_pinned
  
-+_NHD_SSD_CAKE = __import__('os').environ.get('NHD_SSD_CAKE', '0') == '1'
++import os
++
++# The explicit cu_seqlens API derives its own chunk tables on device. Keep stock tables
++# for initial states (which Triton fallback may need), and for triple/auto compatibility.
++_NHD_CAKE_EXTRA_TABLES = (os.environ.get("NHD_SSD_CAKE") == "1"
++                          and os.environ.get("NHD_CAKE_FORM") != "cu")
 +
  REPLAY_WORK_POSITION_IN_DECODE_BATCH = 0
  REPLAY_WORK_CACHE_SLOT = 1
  REPLAY_WORK_PNAT = 2
-@@ -563,7 +565,8 @@ class Mamba2Metadata:
+@@ -563,7 +570,7 @@ class Mamba2Metadata:
              self.use_initial_states = bool(
                  self.has_initial_states_cpu[:num_contexts].any())
  
 -            if self.use_initial_states:
-+            # Nemotron Hyperdrive: the CAKE SSD prefill (NHD_SSD_CAKE=1) needs the chunk metadata for every prefill.
-+            if self.use_initial_states or _NHD_SSD_CAKE:
++            if self.use_initial_states or _NHD_CAKE_EXTRA_TABLES:
                  _extra = compute_extra_chunks_cpu(attn_metadata.seq_lens,
                                                    num_contexts, self.chunk_size)
  

@@ -1,7 +1,7 @@
 # Part of Hyperdrive recipes, https://github.com/Hyperdrive-Project/recipes
 # Apache-2.0. If this helps you, a credit to Hyperdrive recipes is appreciated.
 # Hyperdrive image: stock NGC TensorRT-LLM 1.4.0rc1 + the Hyperdrive source patches (Python / Triton / CuTe-DSL only).
-# Every patch is env-gated: with no NHD_* variables set, this image behaves exactly like the stock one.
+# Performance switches use NHD_* variables. The tool parser fixes also apply with those switches off.
 #   docker build -t nemotron-hyperdrive:1.4.0rc1 .                                     # Spark, B200 Oct, B300 Oct
 #   docker build --build-arg NHD_STACK=v3 -t nemotron-hyperdrive:1.4.0rc1-v3 .         # B200 v3, B300 v2 / v3
 # NHD_STACK=v3 adds, on top of patches 01-07, the November kernels in the order the cloud job loop applied them

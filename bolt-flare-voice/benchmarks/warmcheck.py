@@ -19,9 +19,9 @@ def call(messages, max_tokens, stream=False):
 
 
 args = type("A", (), {"max_tokens": 32, "reasoning": "off"})()
-for name, warm in (("none", None), ("hello-1tok", ("Hello.", 1)), ("hello-8tok", ("Hello.", 8)),
-                   ("system-only-8tok", (None, 8)), ("hello-1tok-wait2s", ("Hello.", 1, 2.0))):
-    system = R.system_prompt(random.Random(hash(name) % 10000 + 50000), 99)
+for index, (name, warm) in enumerate((("none", None), ("hello-1tok", ("Hello.", 1)), ("hello-8tok", ("Hello.", 8)),
+                   ("system-only-8tok", (None, 8)), ("hello-1tok-wait2s", ("Hello.", 1, 2.0)))):
+    system = R.system_prompt(random.Random(50000 + index), 99)
     if warm:
         msgs = [{"role": "system", "content": system}] + ([{"role": "user", "content": warm[0]}] if warm[0] else [])
         call(msgs, warm[1])

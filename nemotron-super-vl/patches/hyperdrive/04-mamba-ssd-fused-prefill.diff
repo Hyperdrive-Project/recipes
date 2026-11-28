@@ -62,7 +62,7 @@
  def _mamba_chunk_scan_combined_fwd(
          x,
          dt,
-@@ -335,72 +383,61 @@
+@@ -335,72 +383,63 @@
                                        dt_softplus=dt_softplus,
                                        dt_limit=dt_limit)
  
@@ -75,7 +75,9 @@
 -                              seq_idx=seq_idx,
 -                              states_in_fp32=True)
 +    use_scan = (NHD_SSD_FUSED_SCAN and z is None and batch == 1 and out is not None
-+                and (cu_seqlens is None or cu_seqlens.shape[0] == 2) and (D is None or D.dim() == 1)
++                and seqlen > 0 and ((cu_seqlens is None and seq_idx is None)
++                                    or (cu_seqlens is not None and cu_seqlens.shape[0] == 2))
++                and (D is None or D.dim() == 1)
 +                and dstate <= 128 and chunk_size <= 256)
 +    if use_scan:
 +        # 2-5 in one pass for a single sequence (bit-identical to the rc1 kernels; see ssd_fused_scan.py)
@@ -190,7 +192,7 @@
      else:
 --- a/tensorrt_llm/_torch/modules/mamba/ssd_fused_scan.py	1970-01-01 00:00:00.000000000 +0000
 +++ b/tensorrt_llm/_torch/modules/mamba/ssd_fused_scan.py	2026-10-23 02:02:46.063687142 +0000
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,200 @@
 +# Nemotron Hyperdrive (2026-10-22): single-pass Mamba-2 SSD prefill (chunk_state + state_passing + bmm + chunk_scan)
 +# for one sequence (the chunked-prefill case: one long prompt per forward), TRT-LLM 1.4.0rc1.
 +#
@@ -363,7 +365,10 @@
 +    _, _, ngroups, dstate = B.shape
 +    assert D is None or D.dim() == 1
 +    st_dtype = state_dtype if state_dtype is not None else C.dtype
-+    states = torch.empty((1, nchunks, nheads, headdim, dstate), device=x.device, dtype=st_dtype)
++    # Only the state entering the final chunk is consumed. Its logical chunk axis keeps
++    # rc1's expected shape; both Triton kernels use the provided (zero) chunk stride.
++    states = torch.empty((1, 1, nheads, headdim, dstate), device=x.device, dtype=st_dtype)
++    states = states.expand(1, nchunks, nheads, headdim, dstate)
 +    final_states = torch.empty((1, nheads, headdim, dstate), device=x.device, dtype=torch.float32)
 +    ist = initial_states
 +    grid = lambda META: (triton.cdiv(headdim, META["BLOCK_SIZE_N"]), nheads)
