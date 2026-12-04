@@ -31,11 +31,11 @@ sessions. Draft acceptance 0.59-0.60 across repeats.
 Our 2026-10-30 SparkBench submission (without FancyCake 48) listed 47.2 / 24.6 / 15.5; its 4K figure was a
 single run while 50K and 100K were 3-run means, so use the table above instead.
 
-Quality (reasoning on): GSM8K 49/50, HumanEval 28/30, tools 11/11, needle to 100K 9/9
+The October 30 submission, with FancyCake off and reasoning on, scored GSM8K 49/50, HumanEval 28/30, tools 11/11 and needle retrieval 9/9 at 2,530 / 19,762 / 61,618 actual prompt tokens. Its archived HumanEval sample shares 3 of 30 items with the current pinned suite.
 ([results-quality/q-D8-final.json](results-quality/q-D8-final.json)).
 
-**FancyCake 48** (2026-11-02, single user): decode 53.95 vs 56.88 ms per step (5.2% faster), at the cost of a smaller KV
-cache. It is on in the SparkBench numbers above. Details: [fancycake-48/](fancycake-48/README.md).
+**FancyCake 48** (2026-11-02, single user): 54.10 vs 56.88 ms between streamed chunks in the deferred-and-free configuration (4.9% lower), at the cost of a smaller KV
+cache. It was on in the SparkBench numbers above. Those runs predate the per-layer scale and readiness checks in this checkout. Details: [fancycake-48/](fancycake-48/README.md).
 
 ## What the recipe changes (each measured, kept only if it won)
 

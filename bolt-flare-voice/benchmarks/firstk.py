@@ -16,8 +16,8 @@ model = json.load(urllib.request.urlopen(R.BASE + "/v1/models"))["data"][0]["id"
 KS = (1, 3, 5, 8, 12, 15)
 
 
-def turn(messages):
-    body = {"model": model, "messages": messages, "max_tokens": 48, "temperature": 0.7, "top_p": 0.95, "stream": True,
+def turn(messages, max_tokens=48):
+    body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.7, "top_p": 0.95, "stream": True,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(R.BASE + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0 = time.time(); marks = {}; n = 0; text = ""
@@ -36,7 +36,7 @@ def turn(messages):
 
 rng = random.Random(777)
 system = R.system_prompt(rng, 7)
-turn([{"role": "system", "content": system}, {"role": "user", "content": "Hello."}])  # warm the system prompt
+turn([{"role": "system", "content": system}, {"role": "user", "content": "Hello."}], max_tokens=1)  # warm the system prompt
 for gap in [float(g) for g in a.gaps.split(",")]:
     messages = [{"role": "system", "content": system}]
     rows = []
@@ -50,5 +50,5 @@ for gap in [float(g) for g in a.gaps.split(",")]:
     for k in KS:
         v = sorted(m[k] for m in rows[1:] if k in m)
         if v:
-            parts.append(f"k{k} p50 {statistics.median(v) * 1e3:.0f} ms (n={len(v)})")
+            parts.append(f"chunk{k} p50 {statistics.median(v) * 1e3:.0f} ms (n={len(v)})")
     print(f"gap {gap:.0f}s: " + "; ".join(parts), flush=True)

@@ -26,7 +26,7 @@
         "cd nemotron-super-vl && docker build --build-arg NHD_STACK=v3 -t nemotron-hyperdrive:1.4.0rc1-v3 .",
         "cd nemotron-super-vl && scripts/make_fp4_mamba.sh"
       ],
-      "serve": "cd nemotron-super-vl && IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 MODEL=super-vl-nvfp4-m4 scripts/serve.sh configs/b300/hyperdrive-b300-v3.yaml configs/b300/hyperdrive-b300-v3.env && scripts/wait_ready.sh",
+      "serve": "cd nemotron-super-vl && WAIT_READY=1 IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 MODEL=super-vl-nvfp4-m4 scripts/serve.sh configs/b300/hyperdrive-b300-v3.yaml configs/b300/hyperdrive-b300-v3.env",
       "stop": "cd nemotron-super-vl && scripts/stop.sh",
       "endpoint": "http://127.0.0.1:8000/v1",
       "served_model": "nemotron-3.5-super-vl"
@@ -47,7 +47,7 @@
         "cd nemotron-super-vl && scripts/download_models.sh ./models",
         "cd nemotron-super-vl && docker build --build-arg NHD_STACK=v3 -t nemotron-hyperdrive:1.4.0rc1-v3 ."
       ],
-      "serve": "cd nemotron-super-vl && IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 scripts/serve.sh configs/b300/hyperdrive-b300-v2.yaml configs/b300/hyperdrive-b300-v2.env && scripts/wait_ready.sh",
+      "serve": "cd nemotron-super-vl && WAIT_READY=1 IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 scripts/serve.sh configs/b300/hyperdrive-b300-v2.yaml configs/b300/hyperdrive-b300-v2.env",
       "stop": "cd nemotron-super-vl && scripts/stop.sh",
       "endpoint": "http://127.0.0.1:8000/v1",
       "served_model": "nemotron-3.5-super-vl"
@@ -70,7 +70,7 @@
         "cd nemotron-super-vl && docker build --build-arg NHD_STACK=v3 -t nemotron-hyperdrive:1.4.0rc1-v3 .",
         "cd nemotron-super-vl && scripts/make_fp4_mamba.sh"
       ],
-      "serve": "cd nemotron-super-vl && IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 MODEL=super-vl-nvfp4-m4 scripts/serve.sh configs/b200/hyperdrive-b200-v3.yaml configs/b200/hyperdrive-b200-v3.env && scripts/wait_ready.sh",
+      "serve": "cd nemotron-super-vl && WAIT_READY=1 IMAGE=nemotron-hyperdrive:1.4.0rc1-v3 MODEL=super-vl-nvfp4-m4 scripts/serve.sh configs/b200/hyperdrive-b200-v3.yaml configs/b200/hyperdrive-b200-v3.env",
       "stop": "cd nemotron-super-vl && scripts/stop.sh",
       "endpoint": "http://127.0.0.1:8000/v1",
       "served_model": "nemotron-3.5-super-vl"
@@ -90,7 +90,7 @@
       "setup": [
         "cd nemotron-super-vl && scripts/download_models.sh ./models"
       ],
-      "serve": "cd nemotron-super-vl && configs/sglang/serve-b200.sh ./models && scripts/wait_ready.sh",
+      "serve": "cd nemotron-super-vl && WAIT_READY=1 configs/sglang/serve-b200.sh ./models",
       "stop": "docker rm -f nhd-sglang",
       "endpoint": "http://127.0.0.1:8000/v1",
       "served_model": "nemotron-3.5-super-vl"
@@ -130,7 +130,7 @@
         "cd nemotron-super-vl && scripts/download_models.sh ./models",
         "cd nemotron-super-vl && docker build -t nemotron-hyperdrive:1.4.0rc1 ."
       ],
-      "serve": "cd nemotron-super-vl && scripts/serve.sh configs/spark/hyperdrive-spark.yaml configs/spark/hyperdrive-spark.env && scripts/wait_ready.sh",
+      "serve": "cd nemotron-super-vl && WAIT_READY=1 scripts/serve.sh configs/spark/hyperdrive-spark.yaml configs/spark/hyperdrive-spark.env",
       "stop": "cd nemotron-super-vl && scripts/stop.sh",
       "endpoint": "http://127.0.0.1:8000/v1",
       "served_model": "nemotron-3.5-super-vl"
@@ -143,8 +143,8 @@
         "spark"
       ],
       "engine": "NVIDIA Flare (patched)",
-      "use_for": "real-time voice: lowest time to the first spoken word",
-      "result": "0.084 s to first token, ~0.30 s to first phrase, 60.8 tok/s decode",
+      "use_for": "low LLM streaming latency for cached voice turns",
+      "result": "0.084 s to the first response chunk, ~0.30 s to chunk 15; 60.8 emitted tokens per GPU-active second",
       "quality": "48/50, 27-29/30, 11/11",
       "docs": "bolt-flare-voice/README.md",
       "setup": [
@@ -166,7 +166,7 @@
       "engine": "vLLM (eugr b12x image, pinned) + Hyperdrive overlays + FancyCake 48",
       "use_for": "a fast local chat and agent model, long context",
       "result": "SparkBench PBM 49.8 / 25.7 / 16.2 tok/s at 4K / 50K / 100K",
-      "quality": "GSM8K 49/50, HumanEval 28/30, tools 11/11",
+      "quality": "FancyCake deferred+free vs stock: GSM8K 98/100 vs 99/100, HumanEval 27/30 each, tools 17/20 each. Matched retrieval 3/3 each at 30,850 actual prompt tokens.",
       "docs": "qwen-flash-next/README.md",
       "setup": [
         "hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision b9ce18a6887e18c089fdea8509a33e63429a3300"
@@ -179,6 +179,7 @@
   ],
   "checks": {
     "quality": "python3 correctness/eval.py --label mine --tasks math,code,tools --reasoning on",
-    "throughput": "nemotron-super-vl/scripts/aiperf_sweep.sh 8192 1024 \"1 8 32 64 128\""
+    "throughput": "nemotron-super-vl/scripts/aiperf_sweep.sh 8192 1024 \"1 8 32 64 128\"",
+    "b300_headline": "nemotron-super-vl/scripts/aiperf_sweep.sh --headline 8192 1024 \"160\""
   }
 }

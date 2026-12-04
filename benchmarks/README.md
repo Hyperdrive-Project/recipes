@@ -18,3 +18,5 @@ python3 benchmarks/agent_suite.py --label my-run --contexts 4096,32768 --session
 [`nemotron-super-vl/scripts/aiperf_sweep.sh`](../nemotron-super-vl/scripts/aiperf_sweep.sh) runs AIPerf 0.13 with
 `--num-dataset-entries N+C`, so every measured prompt is new. Without that flag AIPerf replays its warm-up prompts in
 the measured phase, and on a server with prefix caching about half of them become cache hits.
+
+The dry-run uses a local mock HTTP server and a deterministic fixture tokenizer. Pass `--tokenizer` to exercise an installed model tokenizer. Mock throughputs exercise the harness only.

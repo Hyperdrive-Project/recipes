@@ -3,8 +3,7 @@
 # Apache-2.0. If this helps you, a credit to Hyperdrive recipes is appreciated.
 """Robot/speech conversation benchmark: multi-turn sessions with a long cached system prompt and short user turns.
 
-Per turn (streaming chat, reasoning off by default): TTFT, time to first phrase (the 15th streamed content chunk, about
-15 tokens: enough to start text-to-speech), and decode tok/s after the first token. Sessions use different persona
+Per turn (streaming chat, reasoning off by default): TTFT, time to 15th nonempty streamed content chunk, and estimated wall decode tok/s after the first chunk. Sessions use different persona
 details and utterances, so no session reuses another's prefix; within a session the history is reused, as on a robot.
 usage: robot_turns.py --label L [--sessions 3] [--turns 8] [--reasoning off|on] [--max-tokens 96] [--out F]"""
 import argparse, json, random, statistics, time, urllib.request
@@ -45,7 +44,7 @@ def turn(model, messages, a):
             for c in d.get("choices", []):
                 delta = c.get("delta", {})
                 if (delta.get("reasoning_content") or delta.get("reasoning")) and first is None:
-                    first = time.time()  # first token of any kind (thinking counts for TTFT)
+                    first = time.time()  # first nonempty response chunk (reasoning counts for TTFT)
                 piece = delta.get("content") or ""
                 if piece:
                     chunks += 1; text += piece
@@ -54,10 +53,10 @@ def turn(model, messages, a):
                     if chunks == 15:
                         phrase = now
     t1 = time.time()
-    out = usage.get("completion_tokens") or chunks
+    out = usage.get("completion_tokens")
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
     return dict(ttft=None if first is None else first - t0, phrase=None if phrase is None else phrase - t0,
-                decode=(out - 1) / (t1 - first) if first and out > 1 and t1 > first else None,
+                decode=(out - 1) / (t1 - first) if first and out is not None and out > 1 and t1 > first else None,
                 prompt=usage.get("prompt_tokens"), cached=cached, completion=out, reply=text)
 
 
@@ -82,7 +81,7 @@ def main():
         if not v:
             return "n/a"
         v.sort(); return f"p50 {statistics.median(v):.3f} p95 {v[min(len(v) - 1, int(.95 * len(v)))]:.3f} (n={len(v)})"
-    summary = (f"[robot {a.label}] reasoning {a.reasoning}: cached turns: TTFT {stat('ttft')} s; first phrase {stat('phrase')} s; "
+    summary = (f"[robot {a.label}] reasoning {a.reasoning}: cached turns: TTFT {stat('ttft')} s; 15th content chunk {stat('phrase')} s; "
                f"decode {stat('decode')} tok/s | first turns TTFT {[None if r['ttft'] is None else round(r['ttft'], 3) for r in rows if r['turn'] == 0]} "
                f"| mean prompt {statistics.mean(r['prompt'] or 0 for r in rows):.0f} tok, cached {statistics.mean((r['cached'] or 0) for r in rows if r['turn'] > 0):.0f}")
     print(summary)

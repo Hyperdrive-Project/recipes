@@ -664,7 +664,7 @@
          # Context requests are not drafted by the block worker (zero placeholder
          # token); fill their draft-prob slot rows with a one-hot placeholder so
          # they are a legal distribution when they become gen requests next iter.
-@@ -1866,6 +2357,152 @@
+@@ -1866,6 +2357,154 @@
              "next_new_tokens": next_new_tokens,
          }
  
@@ -698,6 +698,12 @@
 +            f"theta={theta} ctl={_NHD_ADAPTK_CTL or '-'} K={K} slots={num_slots}"
 +        )
 +
++    def _nhd_can_truncate_verify(self, spec_metadata):
++        # Only the exact-match path supports the -1 sentinel used to reject shortened drafts.
++        return (_NHD_ADAPTK and not spec_metadata.is_ragged_verify
++                and not spec_metadata.enable_penalty
++                and not self._can_use_rejection_sampling(spec_metadata))
++
 +    def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
 +        """NHD adaptk: force-reject drafts past each request's verify length (strict acceptance only)."""
 +        if self._nhd_vlen is None:
@@ -710,11 +716,7 @@
 +        if num_gens > 0 and draft_tokens.dim() == 2 and draft_tokens.shape[1] > 0:
 +            vl = self._nhd_vlen[self._batch_to_slot[num_contexts : num_contexts + num_gens]]
 +            self._nhd_vl_used = vl
-+            if (
-+                _NHD_ADAPTK
-+                and not getattr(spec_metadata, "enable_penalty", False)
-+                and not self._can_use_rejection_sampling(spec_metadata)
-+            ):
++            if self._nhd_can_truncate_verify(spec_metadata):
 +                pos = torch.arange(1, draft_tokens.shape[1] + 1, device=draft_tokens.device)
 +                draft_tokens = torch.where(
 +                    pos[None, :] > vl[:, None].to(pos.dtype),
